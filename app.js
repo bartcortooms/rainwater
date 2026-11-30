@@ -95,21 +95,136 @@ async function searchLocations(query) {
 
 /* ─────────────── Climate fetch & aggregation ─────────────── */
 
-async function fetchClimate(lat, lon) {
-  const now = new Date();
+// Open-Meteo snaps to its ERA5 grid (0.1° to 0.25°). 0.01° (about 1 km) is far finer, so
+// rounding only rarely changes which cell answers, yet a returning place still hits the cache.
+const roundCoord = x => (Math.round(x * 100) / 100).toFixed(2);
+
+function climateRange() {
   // ERA5 archive lags ~6 days. Fetch the last CLIMATE_YEARS complete calendar
   // years plus the current year up to the archive edge.
-  const endDate = new Date(now.getTime() - 6 * 86400e3);
+  const endDate = new Date(Date.now() - 6 * 86400e3);
   const lastFullYear = endDate.getFullYear() - 1;
   const startYear = lastFullYear - (CLIMATE_YEARS - 1);
-  const iso = d => d.toISOString().slice(0, 10);
-  const url = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}` +
-              `&start_date=${startYear}-01-01&end_date=${iso(endDate)}` +
-              `&daily=precipitation_sum,et0_fao_evapotranspiration&timezone=auto`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('Climate fetch failed: ' + res.status);
-  const data = await res.json();
-  return parseClimate(data, lat);
+  return { start: `${startYear}-01-01`, end: endDate.toISOString().slice(0, 10) };
+}
+
+/* Saved climate answers. One localStorage entry per place (about 30 KB: just the
+   two daily arrays, the first date and the range asked for). Fresh when it matches
+   today's range; one up to SAVED_MAX_AGE old is still used if the archive is
+   unreachable. Storage may be missing, full or corrupted: every call is
+   wrapped and a failure just means fetching. */
+const SAVED_PREFIX = 'rainwater:v1:climate:';
+const SAVED_MAX_PLACES = 8;
+const SAVED_MAX_AGE = 7 * 86400e3;
+
+function savedKeysOldestFirst() {
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith(SAVED_PREFIX)) keys.push(k);
+  }
+  const age = k => readSaved(k)?.savedAt || 0;   // corrupted entries count as oldest
+  return keys.sort((a, b) => age(a) - age(b));
+}
+
+function readSaved(key) {
+  try {
+    const e = JSON.parse(localStorage.getItem(key));
+    if (e && typeof e.start === 'string' && typeof e.end === 'string' && typeof e.first === 'string' && Number.isFinite(e.savedAt) &&
+        Array.isArray(e.rain) && Array.isArray(e.et) && e.rain.length && e.rain.length === e.et.length) return e;
+  } catch (err) { /* unavailable or corrupted: treated as not saved */ }
+  return null;
+}
+
+function writeSaved(key, daily, start, end) {
+  try {
+    const entry = { savedAt: Date.now(), start, end, first: daily.time[0],
+                    rain: daily.precipitation_sum, et: daily.et0_fao_evapotranspiration };
+    const store = () => localStorage.setItem(key, JSON.stringify(entry));
+    try { store(); } catch (err) {
+      // Probably full: drop the oldest other place and try once more.
+      const oldest = savedKeysOldestFirst().find(k => k !== key);
+      if (oldest) localStorage.removeItem(oldest);
+      store();
+    }
+    // Entries too old to be a fallback are dropped, so a place seen once does not linger.
+    for (const k of savedKeysOldestFirst()) {
+      if (k !== key && Date.now() - (readSaved(k)?.savedAt || 0) > SAVED_MAX_AGE) localStorage.removeItem(k);
+    }
+    const others = savedKeysOldestFirst().filter(k => k !== key);
+    while (others.length > SAVED_MAX_PLACES - 1) localStorage.removeItem(others.shift());
+  } catch (err) { /* nothing saved; the next visit fetches again */ }
+}
+
+// Rebuild the raw Open-Meteo shape, so parseClimate stays the one place that validates.
+function savedToData(e) {
+  const time = [];
+  for (let t = Date.parse(e.first), i = 0; i < e.rain.length; i++, t += 86400e3) {
+    time.push(new Date(t).toISOString().slice(0, 10));
+  }
+  return { daily: { time, precipitation_sum: e.rain, et0_fao_evapotranspiration: e.et } };
+}
+
+const savedKey = (lat, lon) => `${SAVED_PREFIX}${roundCoord(lat)},${roundCoord(lon)}`;
+
+// A saved answer for this place no older than SAVED_MAX_AGE, whatever its range:
+// { climate, savedAt }, or null.
+function savedClimate(lat, lon) {
+  const e = readSaved(savedKey(lat, lon));
+  if (!e || Date.now() - e.savedAt > SAVED_MAX_AGE) return null;
+  try { return { climate: parseClimate(savedToData(e), lat), savedAt: e.savedAt }; } catch (err) { return null; }
+}
+
+// Seconds from a Retry-After header, only when it is a plain number up to an hour;
+// a date, a huge or a missing value gives 0 (no number is quoted).
+function retryAfterSeconds(header) {
+  const s = /^\s*\d{1,6}\s*$/.test(header || '') ? parseInt(header, 10) : 0;
+  return s >= 1 && s <= 3600 ? s : 0;
+}
+
+const climateRequests = new Map();   // identical requests in flight share one fetch
+
+function fetchClimate(lat, lon) {
+  const { start, end } = climateRange();
+  const key = savedKey(lat, lon);
+  const e = readSaved(key);
+  if (e && e.start === start && e.end === end) {
+    try { return Promise.resolve(parseClimate(savedToData(e), lat)); } catch (err) { /* refetch */ }
+  }
+  const id = key + start + end;
+  if (!climateRequests.has(id)) {
+    const request = (async () => {
+      const url = `https://archive-api.open-meteo.com/v1/archive?latitude=${roundCoord(lat)}&longitude=${roundCoord(lon)}` +
+                  `&start_date=${start}&end_date=${end}` +
+                  `&daily=precipitation_sum,et0_fao_evapotranspiration&timezone=auto`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        const err = new Error('Climate fetch failed: ' + res.status);
+        err.status = res.status;
+        // Only readable when the server exposes the header to other sites.
+        err.retryAfter = retryAfterSeconds(res.headers.get('Retry-After'));
+        throw err;
+      }
+      const data = await res.json();
+      let climate;
+      try { climate = parseClimate(data, lat); } catch (err) { err.invalid = true; throw err; }
+      writeSaved(key, data.daily, start, end);
+      return climate;
+    })();
+    climateRequests.set(id, request);
+    const done = () => climateRequests.delete(id);
+    request.then(done, done);
+  }
+  return climateRequests.get(id);
+}
+
+function climateFailureMessage(e) {
+  if (e && e.status === 429) {
+    const minutes = e.retryAfter > 0 ? Math.ceil(e.retryAfter / 60) : 0;
+    const when = minutes ? `in about ${minutes} minute${minutes === 1 ? '' : 's'}` : 'later';
+    return `The free weather archive’s request limit for this network has been reached. Please try again ${when}.`;
+  }
+  return 'Climate data could not be loaded or is incomplete. Please retry.';
 }
 
 // Month-midpoint day-of-year, for daily Kc interpolation.
@@ -381,8 +496,17 @@ async function applyLocation(loc, opts = {}) {
   } catch (e) {
     if (generation !== locationGeneration) return;
     console.error(e);
-    setClimateStatus('Climate data could not be loaded or is incomplete. Please retry.', true);
-    return;
+    const saved = savedClimate(loc.lat, loc.lon);
+    if (!saved) {
+      setClimateStatus(climateFailureMessage(e), true);
+      return;
+    }
+    const day = new Date(saved.savedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    state.climate = saved.climate;
+    setClimateStatus(`Showing saved climate data from ${day}. ` + (e && e.status === 429
+      ? 'The weather archive’s request limit has been reached.'
+      : e && e.invalid ? 'The weather archive’s answer could not be used.' : 'The weather archive could not be reached.'), true);
+    recompute();
   }
 
   // Only the current location and an untouched roof input may accept detection.

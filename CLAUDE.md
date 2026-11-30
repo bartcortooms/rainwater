@@ -17,7 +17,7 @@ python3 -m http.server 8765   # serve locally; open http://127.0.0.1:8765/index.
 node --check app.js           # syntax check (no test runner)
 ```
 
-There are no tests, lint, or build steps. The browser is the test runner — use Chrome DevTools / MCP to verify charts render and the map interaction works after non-trivial changes.
+There is no lint or build step. Run the node tests with `node tests/location.test.cjs`; the browser is the test runner for rendering — use Chrome DevTools / MCP to verify charts render and the map interaction works after non-trivial changes.
 
 ## Deployment
 
