@@ -95,9 +95,9 @@ async function searchLocations(query) {
 
 /* ─────────────── Climate fetch & aggregation ─────────────── */
 
-// Open-Meteo snaps to its ERA5 grid (0.1° to 0.25°), so coordinates finer than
-// 0.1° only make the cache key and the request differ for the same weather.
-const roundCoord = x => (Math.round(x * 10) / 10).toFixed(1);
+// Open-Meteo snaps to its ERA5 grid (0.1° to 0.25°). 0.01° (about 1 km) is far finer, so
+// rounding never changes which cell answers, yet a returning place still hits the cache.
+const roundCoord = x => (Math.round(x * 100) / 100).toFixed(2);
 
 function climateRange() {
   // ERA5 archive lags ~6 days. Fetch the last CLIMATE_YEARS complete calendar

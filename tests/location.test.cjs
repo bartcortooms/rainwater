@@ -170,16 +170,16 @@ const okFor = h => () => {
 const failing = (status, retryAfter) => () => ({ ok: false, status,
   headers: { get: name => name === 'Retry-After' && retryAfter ? String(retryAfter) : null } });
 
-test('a saved answer serves later requests and places are keyed by 0.1 degree', async () => {
+test('a saved answer serves later requests and places are keyed by 0.01 degree', async () => {
   const storage = memoryStorage();
   const responses = [];
   const h = cacheHarness({ storage, responses });
   responses.push(okFor(h));
   const first = await h.run('fetchClimate(47.2184, -1.5536)');
   assert.ok(first.years.length >= 9);
-  assert.match(h.calls[0], /latitude=47\.2&longitude=-1\.6&/);
+  assert.match(h.calls[0], /latitude=47\.22&longitude=-1\.55&/);
   await h.run('fetchClimate(47.2184, -1.5536)');
-  await h.run('fetchClimate(47.24, -1.56)');            // same 0.1 degree cell
+  await h.run('fetchClimate(47.2199, -1.5501)');          // same 0.01 degree
   assert.equal(h.calls.length, 1);
   assert.equal(storage.data.size, 1);
 });
@@ -188,13 +188,13 @@ test('identical requests in flight share one fetch', async () => {
   const responses = [];
   const h = cacheHarness({ storage: memoryStorage(), responses });
   responses.push(okFor(h));
-  const [a, b] = await Promise.all([h.run('fetchClimate(10, 20)'), h.run('fetchClimate(10.01, 20.02)')]);
+  const [a, b] = await Promise.all([h.run('fetchClimate(10, 20)'), h.run('fetchClimate(10.001, 20.002)')]);
   assert.equal(h.calls.length, 1);
   assert.equal(a, b);
 });
 
 test('old-range or corrupted entries are refetched; fallbacks must be under 7 days old', async () => {
-  const key = 'rainwater:v1:climate:10.0,20.0';
+  const key = 'rainwater:v1:climate:10.00,20.00';
   const storage = memoryStorage({ [key]: '{not json' });
   const responses = [];
   const h = cacheHarness({ storage, responses });
@@ -218,12 +218,12 @@ test('at most 8 places are kept, oldest first', async () => {
   for (let i = 0; i < 10; i++) {
     responses.push(okFor(h));
     await h.run(`fetchClimate(${i}, 5)`);
-    const k = `rainwater:v1:climate:${i}.0,5.0`;
+    const k = `rainwater:v1:climate:${i}.00,5.00`;
     storage.setItem(k, JSON.stringify({ ...JSON.parse(storage.getItem(k)), savedAt: 1000 + i }));
   }
   assert.equal(storage.data.size, 8);
-  assert.ok(!storage.data.has('rainwater:v1:climate:0.0,5.0'));
-  assert.ok(storage.data.has('rainwater:v1:climate:9.0,5.0'));
+  assert.ok(!storage.data.has('rainwater:v1:climate:0.00,5.00'));
+  assert.ok(storage.data.has('rainwater:v1:climate:9.00,5.00'));
 });
 
 test('missing or throwing storage never breaks fetching', async () => {
@@ -258,7 +258,7 @@ test('a failed request falls back to a saved answer, else says what happened', a
   responses.push(okFor(h));
   await h.run(`applyLocation(${loc})`);
   assert.equal(text('climateStatus').hidden, true);
-  const key = 'rainwater:v1:climate:10.0,20.0';
+  const key = 'rainwater:v1:climate:10.00,20.00';
   storage.setItem(key, JSON.stringify({ ...JSON.parse(storage.getItem(key)), end: '2000-01-01' }));
   responses.push(failing(429, 60));
   await h.run(`applyLocation(${loc})`);
