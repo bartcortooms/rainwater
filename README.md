@@ -64,4 +64,6 @@ Run the lightweight local regression suite with Node.js (no install needed):
 node tests/location.test.cjs
 ```
 
+Climate answers are kept in the browser's localStorage (up to 8 places, keyed by lat/lon rounded to 0.1°), so reloads and returning to a place cost no request to Open-Meteo, which limits each network per hour. An answer is reused for the day it covers; if the archive fails, one up to 7 days old is shown with a note. Nothing is kept if storage is unavailable.
+
 Climate results are hidden while a location loads or when its data is missing or invalid. Retry reloads the selected location without resetting garden and tank settings. Climate records must contain consecutive calendar dates, at least one complete year, and finite nonnegative daily rain and ET₀ values; missing measurements are not treated as zero.
