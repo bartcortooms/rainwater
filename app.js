@@ -96,7 +96,7 @@ async function searchLocations(query) {
 /* ─────────────── Climate fetch & aggregation ─────────────── */
 
 // Open-Meteo snaps to its ERA5 grid (0.1° to 0.25°). 0.01° (about 1 km) is far finer, so
-// rounding never changes which cell answers, yet a returning place still hits the cache.
+// rounding only rarely changes which cell answers, yet a returning place still hits the cache.
 const roundCoord = x => (Math.round(x * 100) / 100).toFixed(2);
 
 function climateRange() {
@@ -147,6 +147,10 @@ function writeSaved(key, daily, start, end) {
       if (oldest) localStorage.removeItem(oldest);
       store();
     }
+    // Entries too old to be a fallback are dropped, so a place seen once does not linger.
+    for (const k of savedKeysOldestFirst()) {
+      if (k !== key && Date.now() - (readSaved(k)?.savedAt || 0) > SAVED_MAX_AGE) localStorage.removeItem(k);
+    }
     const others = savedKeysOldestFirst().filter(k => k !== key);
     while (others.length > SAVED_MAX_PLACES - 1) localStorage.removeItem(others.shift());
   } catch (err) { /* nothing saved; the next visit fetches again */ }
@@ -171,6 +175,13 @@ function savedClimate(lat, lon) {
   try { return { climate: parseClimate(savedToData(e), lat), savedAt: e.savedAt }; } catch (err) { return null; }
 }
 
+// Seconds from a Retry-After header, only when it is a plain number up to an hour;
+// a date, a huge or a missing value gives 0 (no number is quoted).
+function retryAfterSeconds(header) {
+  const s = /^\s*\d{1,6}\s*$/.test(header || '') ? parseInt(header, 10) : 0;
+  return s >= 1 && s <= 3600 ? s : 0;
+}
+
 const climateRequests = new Map();   // identical requests in flight share one fetch
 
 function fetchClimate(lat, lon) {
@@ -191,11 +202,12 @@ function fetchClimate(lat, lon) {
         const err = new Error('Climate fetch failed: ' + res.status);
         err.status = res.status;
         // Only readable when the server exposes the header to other sites.
-        err.retryAfter = parseInt(res.headers.get('Retry-After'), 10) || 0;
+        err.retryAfter = retryAfterSeconds(res.headers.get('Retry-After'));
         throw err;
       }
       const data = await res.json();
-      const climate = parseClimate(data, lat);
+      let climate;
+      try { climate = parseClimate(data, lat); } catch (err) { err.invalid = true; throw err; }
       writeSaved(key, data.daily, start, end);
       return climate;
     })();
@@ -209,8 +221,8 @@ function fetchClimate(lat, lon) {
 function climateFailureMessage(e) {
   if (e && e.status === 429) {
     const minutes = e.retryAfter > 0 ? Math.ceil(e.retryAfter / 60) : 0;
-    const when = minutes ? `in about ${minutes} minute${minutes === 1 ? '' : 's'}` : 'within the hour';
-    return `The free weather archive’s hourly limit for this network has been reached. Please try again ${when}.`;
+    const when = minutes ? `in about ${minutes} minute${minutes === 1 ? '' : 's'}` : 'later';
+    return `The free weather archive’s request limit for this network has been reached. Please try again ${when}.`;
   }
   return 'Climate data could not be loaded or is incomplete. Please retry.';
 }
@@ -492,8 +504,8 @@ async function applyLocation(loc, opts = {}) {
     const day = new Date(saved.savedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
     state.climate = saved.climate;
     setClimateStatus(`Showing saved climate data from ${day}. ` + (e && e.status === 429
-      ? 'The weather archive’s hourly limit has been reached.'
-      : 'The weather archive could not be reached.'), true);
+      ? 'The weather archive’s request limit has been reached.'
+      : e && e.invalid ? 'The weather archive’s answer could not be used.' : 'The weather archive could not be reached.'), true);
     recompute();
   }
 

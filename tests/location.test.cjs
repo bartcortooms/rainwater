@@ -219,7 +219,7 @@ test('at most 8 places are kept, oldest first', async () => {
     responses.push(okFor(h));
     await h.run(`fetchClimate(${i}, 5)`);
     const k = `rainwater:v1:climate:${i}.00,5.00`;
-    storage.setItem(k, JSON.stringify({ ...JSON.parse(storage.getItem(k)), savedAt: 1000 + i }));
+    storage.setItem(k, JSON.stringify({ ...JSON.parse(storage.getItem(k)), savedAt: Date.now() - (10 - i) * 1000 }));
   }
   assert.equal(storage.data.size, 8);
   assert.ok(!storage.data.has('rainwater:v1:climate:0.00,5.00'));
@@ -246,14 +246,14 @@ test('a failed request falls back to a saved answer, else says what happened', a
   const loc = `({name:'A', lat:10, lon:20})`;
   responses.push(failing(429, 1800));
   await h.run(`applyLocation(${loc})`);
-  assert.match(text('climateStatusText').textContent, /hourly limit/);
+  assert.match(text('climateStatusText').textContent, /request limit/);
   assert.match(text('climateStatusText').textContent, /in about 30 minutes/);
   assert.equal(text('retryClimate').hidden, false);
   assert.equal(h.run('state.climate'), null);
 
   responses.push(failing(429, 0));
   await h.run(`applyLocation(${loc})`);
-  assert.match(text('climateStatusText').textContent, /within the hour/);
+  assert.match(text('climateStatusText').textContent, /try again later\./);
 
   responses.push(okFor(h));
   await h.run(`applyLocation(${loc})`);
@@ -269,4 +269,67 @@ test('a failed request falls back to a saved answer, else says what happened', a
   responses.push(failing(500));
   await h.run(`applyLocation({name:'B', lat:-30, lon:20})`);
   assert.match(text('climateStatusText').textContent, /could not be loaded/);
+});
+
+test('Retry-After is quoted only as a sane number of seconds', async () => {
+  for (const [header, expected] of [['120', /in about 2 minutes/], ['61', /in about 2 minutes/], ['60', /in about 1 minute\./],
+      ['86400', /try again later\./], ['-5', /try again later\./], ['Wed, 21 Oct 2026 07:28:00 GMT', /try again later\./]]) {
+    const responses = [() => ({ ok: false, status: 429, headers: { get: () => header } })];
+    const h = cacheHarness({ storage: memoryStorage(), responses });
+    await h.run(`applyLocation({name:'A', lat:10, lon:20})`);
+    assert.match(h.element('climateStatusText').textContent, expected, header);
+    assert.doesNotMatch(h.element('climateStatusText').textContent, /hourly/);
+  }
+});
+
+test('a full storage drops the oldest other place and retries once', async () => {
+  const storage = memoryStorage();
+  const responses = [];
+  const h = cacheHarness({ storage, responses });
+  for (const i of [1, 2]) {
+    responses.push(okFor(h));
+    await h.run(`fetchClimate(${i}, 5)`);
+    const k = `rainwater:v1:climate:${i}.00,5.00`;
+    storage.setItem(k, JSON.stringify({ ...JSON.parse(storage.getItem(k)), savedAt: Date.now() - i * 1000 }));
+  }
+  const realSet = storage.setItem;
+  let failures = 1;
+  storage.setItem = (k, v) => { if (failures-- > 0) throw new Error('quota'); return realSet(k, v); };
+  responses.push(okFor(h));
+  await h.run('fetchClimate(3, 5)');
+  assert.ok(storage.data.has('rainwater:v1:climate:3.00,5.00'));
+  assert.ok(!storage.data.has('rainwater:v1:climate:2.00,5.00'));   // oldest went
+  assert.ok(storage.data.has('rainwater:v1:climate:1.00,5.00'));
+});
+
+test('writing drops entries older than 7 days', async () => {
+  const old = JSON.stringify({ savedAt: Date.now() - 9 * 86400e3, start: '2016-01-01', end: '2026-01-01', first: '2016-01-01', rain: [0], et: [0] });
+  const storage = memoryStorage({ 'rainwater:v1:climate:1.00,1.00': old });
+  const responses = [];
+  const h = cacheHarness({ storage, responses });
+  responses.push(okFor(h));
+  await h.run('fetchClimate(10, 20)');
+  assert.equal(storage.data.size, 1);
+});
+
+test('a saved read gives exactly what the network read gave, and invalid data is labelled', async () => {
+  const storage = memoryStorage();
+  const responses = [];
+  const h = cacheHarness({ storage, responses });
+  responses.push(() => {
+    const q = new URL(h.calls[0]).searchParams;
+    const data = climate(q.get('start_date'), q.get('end_date'));
+    data.daily.precipitation_sum = data.daily.precipitation_sum.map((_, i) => (i * 7) % 11 / 2);
+    data.daily.et0_fao_evapotranspiration = data.daily.et0_fao_evapotranspiration.map((_, i) => (i * 3) % 13 / 4);
+    return { ok: true, json: async () => data };
+  });
+  const fromNetwork = await h.run('fetchClimate(10, 20)');
+  const fromSaved = await h.run('fetchClimate(10, 20)');
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(fromSaved)), JSON.parse(JSON.stringify(fromNetwork)));
+
+  const bad = [() => ({ ok: true, json: async () => ({ daily: {} }) })];
+  const h2 = cacheHarness({ storage: memoryStorage(), responses: bad });
+  await h2.run(`applyLocation({name:'A', lat:10, lon:20})`);
+  assert.match(h2.element('climateStatusText').textContent, /could not be loaded or is incomplete/);
 });
